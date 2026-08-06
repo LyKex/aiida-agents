@@ -147,7 +147,7 @@ def ask_cmd(ctx: click.Context, question: str, raw: bool, assume_yes: bool) -> N
     """Answer a single question and exit (one-shot).
 
     A write action normally stops the run: it needs approval, and one-shot mode
-    has no terminal to ask. ``--yes`` answers that prompt in advance and lets the
+    has no terminal to ask. `--yes` answers that prompt in advance and lets the
     run go through, using the same approval flow the REPL drives -- the agent's
     proposal is still resolved, validated, and refused back to it if invalid.
     """
