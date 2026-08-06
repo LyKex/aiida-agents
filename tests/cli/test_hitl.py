@@ -16,6 +16,7 @@ Two invariants are tested:
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,8 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
+    ModelResponse,
+    TextPart,
     ToolCallPart,
     ToolReturnPart,
 )
@@ -684,3 +687,149 @@ class TestHeadlessApproval:
 
         assert ran == []
         assert history == []
+
+
+class TestApproveUntilAnswered:
+    """A headless run has to be carried through to an answer.
+
+    Regression from the first graded benchmark run: `ask --yes` approved the
+    agent's first write -- an `import_structure` -- and then exited, because
+    `_handle_deferred` ends the turn where the REPL's human would type the next
+    one. The reply was the agent's opening sentence, nothing was submitted, and
+    the whole run lasted under a minute. Any task whose first write is not its
+    last could never finish.
+    """
+
+    @staticmethod
+    def _scripted_agent(script: list[ModelResponse], ran: list[str]) -> Agent:
+        """An agent that plays ``script`` one response per model request.
+
+        A real ``FunctionModel`` and real approval-gated tools, so the tools are
+        actually deferred, actually run through ``_run_approvals``, and their
+        returns actually reach the next model request -- the whole point being
+        that the model gets to see what its write produced.
+        """
+        from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+        turns = iter(script)
+
+        def _play(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return next(turns)
+
+        agent: Agent = Agent(
+            FunctionModel(_play), output_type=(str, DeferredToolRequests)
+        )
+
+        @agent.tool_plain(requires_approval=True)
+        def import_structure(filepath: str) -> str:
+            """Import a structure."""
+            ran.append(f"import:{filepath}")
+            return "pk=1"
+
+        @agent.tool_plain(requires_approval=True)
+        def add_to_group(pk: int, label: str) -> str:
+            """Put a node in a group."""
+            ran.append(f"group:{pk}:{label}")
+            return "group_pk=2"
+
+        return agent
+
+    @staticmethod
+    def _call(name: str, args: dict[str, Any], call_id: str) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart(name, args, tool_call_id=call_id)])
+
+    @staticmethod
+    def _text(text: str) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(text)])
+
+    def test_two_writes_in_sequence_both_run(self) -> None:
+        """The second write only exists because the first one's result came
+        back: this is the round the old code never reached.
+        """
+        from aiida_agents.cli.hitl import approve_until_answered
+
+        ran: list[str] = []
+        agent = self._scripted_agent(
+            [
+                self._call("import_structure", {"filepath": "si.cif"}, "c1"),
+                self._call("add_to_group", {"pk": 1, "label": "bench"}, "c2"),
+                self._text("Imported pk=1 and added it to group bench."),
+            ],
+            ran,
+        )
+        first = asyncio.run(agent.run("import si.cif then group it"))
+
+        result, answered = approve_until_answered(agent, first)
+
+        assert ran == ["import:si.cif", "group:1:bench"]
+        assert answered is True
+        assert result.output == "Imported pk=1 and added it to group bench."
+
+    def test_the_agent_sees_what_its_write_produced(self) -> None:
+        """The outcome is spliced into the history the next request is built
+        from, so the model can act on the pk it just created rather than
+        guessing one.
+        """
+        from aiida_agents.cli.hitl import approve_until_answered
+
+        ran: list[str] = []
+        agent = self._scripted_agent(
+            [
+                self._call("import_structure", {"filepath": "si.cif"}, "c1"),
+                self._text("done"),
+            ],
+            ran,
+        )
+        first = asyncio.run(agent.run("import si.cif"))
+
+        result, _ = approve_until_answered(agent, first)
+
+        returns = [
+            part
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        assert ("import_structure", "pk=1") in [
+            (part.tool_name, part.content) for part in returns
+        ]
+
+    def test_a_model_that_only_proposes_writes_hits_the_budget(self) -> None:
+        """Nobody is watching a headless run, and every round costs tokens, so
+        a model that never stops proposing is stopped -- and the caller is told
+        that it was stopped, not that it finished.
+        """
+        from itertools import count
+
+        from aiida_agents.cli.hitl import _MAX_HEADLESS_TURNS, approve_until_answered
+
+        ran: list[str] = []
+        ids = count()
+        agent = self._scripted_agent(
+            [
+                self._call("import_structure", {"filepath": "si.cif"}, f"c{next(ids)}")
+                for _ in range(_MAX_HEADLESS_TURNS + 5)
+            ],
+            ran,
+        )
+        first = asyncio.run(agent.run("keep importing"))
+
+        result, answered = approve_until_answered(agent, first)
+
+        assert answered is False
+        assert isinstance(result.output, DeferredToolRequests)
+        assert len(ran) == _MAX_HEADLESS_TURNS
+
+    def test_an_answer_on_the_first_turn_is_returned_untouched(self) -> None:
+        """Nothing to approve, nothing to resume: the common read-only run must
+        not pay for this loop.
+        """
+        from aiida_agents.cli.hitl import approve_until_answered
+
+        agent = self._scripted_agent([self._text("42")], [])
+        first = asyncio.run(agent.run("what is 6 times 7"))
+
+        result, answered = approve_until_answered(agent, first)
+
+        assert (result.output, answered) == ("42", True)

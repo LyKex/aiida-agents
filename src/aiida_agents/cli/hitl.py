@@ -15,11 +15,14 @@ pass on top (see ``_triage_submissions``). Without that, a non-submission write
 tool -- ``import_structure``, or any write tool a plugin contributes -- is
 previewed, approved, and then silently dropped.
 
-The flow is also what ``ask --yes`` drives headlessly: the only thing that
-differs there is who answers the confirmation prompt (see ``_confirm_and_run``'s
-``assume_yes``). Triage, auto-denial of invalid submissions, main-thread
-execution and the splice back into history are shared, so a headless run and a
-REPL run submit through exactly the same code.
+The flow is also what ``ask --yes`` drives headlessly, through
+``approve_until_answered``. Two things differ there and nothing else: who
+answers the confirmation prompt (``_confirm_and_run``'s ``assume_yes``), and
+who takes the next turn. In the REPL the turn ends at an approval because a
+human types what comes next; headless, the outcomes are handed straight back to
+the agent and it is resumed, until it has an answer instead of another write.
+Triage, auto-denial of invalid submissions, main-thread execution and the
+splice into history are shared, so both paths submit through the same code.
 """
 
 from __future__ import annotations
@@ -43,6 +46,13 @@ logger = logging.getLogger(__name__)
 # Bound the propose -> deny -> retry loop so a model that keeps emitting bad
 # inputs cannot spin forever.
 _MAX_APPROVAL_ROUNDS = 10
+
+# Bound the approve -> resume -> approve-again loop of a headless run. Each turn
+# is one model request and at most one round of approvals; a real task needs a
+# handful (import a structure, build inputs, submit), so 20 leaves generous room
+# while still stopping a model that proposes writes forever. Unlike the REPL,
+# nobody is watching to interrupt it, and every turn costs tokens.
+_MAX_HEADLESS_TURNS = 20
 
 # The approval-gated write tools that resolve to an AiiDA submission. Both funnel
 # through the same resolve/validate/submit path; they differ only in where the
@@ -444,3 +454,51 @@ def _handle_deferred(
 
     click.echo("\n⚠️  Too many correction rounds; stopping without submitting.")
     return history
+
+
+def _resume_after_approval(agent: Agent, history: list[ModelMessage]) -> Any:
+    """Hand the agent its own approval outcomes and let it carry on.
+
+    Same shape as :func:`_rerun_with_denials` -- ``agent.run(None, ...)`` with a
+    message history rather than a fresh question -- because it is the same move:
+    the last thing in ``history`` is a tool return the model has not seen yet.
+    """
+    resumed = asyncio.run(agent.run(None, message_history=history))
+    _log_tool_calls_debug(resumed.new_messages(), console)
+    record_run(agent, resumed)
+    return resumed
+
+
+def approve_until_answered(agent: Agent, result: Any) -> tuple[Any, bool]:
+    """Approve, resume, repeat, until the agent has an answer instead of a write.
+
+    :func:`_handle_deferred` is written for the REPL, where the turn *ends* at an
+    approval because the human types what comes next. A headless run has no such
+    human: stopping there leaves the agent one sentence into its own plan, having
+    imported a structure it will now never submit. So each round's outcomes are
+    handed straight back and the agent is resumed, which is what a person would
+    do by pressing Enter.
+
+    Returns ``(result, answered)``. ``answered`` is False only when the turn
+    budget ran out -- the caller says so, because "the agent stopped" and "we
+    stopped the agent" are different facts and only one of them is the agent's.
+    Anything the agent did approve has already run and is in the profile either
+    way.
+    """
+    history: list[ModelMessage] = []
+    for _ in range(_MAX_HEADLESS_TURNS):
+        if not isinstance(result.output, DeferredToolRequests):
+            return result, True
+
+        updated = _handle_deferred(agent, result, history, assume_yes=True)
+        if updated is history:
+            # _handle_deferred returns the history it was given, unchanged, when
+            # nothing ran: no approvals were proposed, or the correction budget
+            # went first. Resuming on an unchanged history would replay the same
+            # turn, so stop and let the caller report what there is.
+            return result, True
+
+        history = updated
+        result = _resume_after_approval(agent, history)
+
+    return result, False

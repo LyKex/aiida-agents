@@ -30,7 +30,7 @@ from aiida_agents.cli.output import (
     _render_tool_calls,
     console,
 )
-from aiida_agents.cli.hitl import _handle_deferred
+from aiida_agents.cli.hitl import _MAX_HEADLESS_TURNS, approve_until_answered
 from aiida_agents.cli.rag import rag
 from aiida_agents.cli.sandbox import sandbox
 from aiida_agents.cli.repl import _run_repl
@@ -149,7 +149,9 @@ def ask_cmd(ctx: click.Context, question: str, raw: bool, assume_yes: bool) -> N
     A write action normally stops the run: it needs approval, and one-shot mode
     has no terminal to ask. `--yes` answers that prompt in advance and lets the
     run go through, using the same approval flow the REPL drives -- the agent's
-    proposal is still resolved, validated, and refused back to it if invalid.
+    proposal is still resolved, validated, and refused back to it if invalid --
+    then resumes the agent with the outcome, as many rounds as the task needs,
+    up to a turn budget.
     """
     settings = _resolve_settings_or_fail(ctx.obj["provider"], ctx.obj["model"])
     steps = _resolve_plan(ctx.obj["agent"], question, settings)
@@ -189,17 +191,30 @@ def ask_cmd(ctx: click.Context, question: str, raw: bool, assume_yes: bool) -> N
                 )
                 raise SystemExit(2)
             # The REPL's own approval flow, with the confirmation answered in
-            # advance. It runs the approved calls on the main thread and splices
-            # their outcomes into the history it returns.
-            _handle_deferred(agent, result, [], assume_yes=True)
-            # The turn ended in an approval rather than a reply, so there is no
-            # answer for a later step to build on -- the same stop the REPL makes
-            # for the same reason.
-            if index < len(steps):
+            # advance -- and then resumed, round after round, until the agent has
+            # an answer rather than another write to propose. The REPL's turn
+            # ends at an approval because a human types what comes next; here
+            # nobody does, and stopping would leave the agent one sentence into
+            # its own plan.
+            result, answered = approve_until_answered(agent, result)
+            if not answered:
                 click.echo(
-                    "Plan stopped: this step produced nothing to build on.", err=True
+                    f"Stopped after {_MAX_HEADLESS_TURNS} approval rounds: the "
+                    "turn budget ran out, not the agent. Whatever was approved "
+                    "has already run.",
+                    err=True,
                 )
-            return
+            if isinstance(result.output, DeferredToolRequests):
+                # Still mid-write, so there is no reply to print and nothing for
+                # a later step to build on. What did run is in the profile and in
+                # the trace; only the agent's account of it is missing.
+                if index < len(steps):
+                    click.echo(
+                        "Plan stopped: this step produced nothing to build on.",
+                        err=True,
+                    )
+                return
+            _render_tool_calls(result.new_messages(), console)  # debug-gated
 
         if len(steps) > 1:
             console.print(

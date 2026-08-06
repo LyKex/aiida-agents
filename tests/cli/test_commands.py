@@ -249,13 +249,15 @@ class TestAskYes:
 
     Without it a proposed write stops the run (exit 2, tested above), so a
     script, a benchmark, or CI can read a profile but never submit. The flag
-    hands the decision to the caller *and nothing else*: it is the REPL's own
+    hands the *decision* to the caller and nothing else: it is the REPL's own
     approval flow that runs, so triage, auto-denial and the splice back into
     history are not reimplemented here and cannot drift.
     """
 
     @staticmethod
-    def _spy(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
+    def _spy(
+        monkeypatch: pytest.MonkeyPatch, answered: bool = True
+    ) -> dict[str, object]:
         """Run `ask` against a deferred write, recording how it was handled."""
         from pydantic_ai.tools import DeferredToolRequests
 
@@ -268,20 +270,16 @@ class TestAskYes:
         ) -> _FakeResult:
             return _FakeResult(DeferredToolRequests(approvals=[]))
 
-        def _fake_handle(
-            agent: object,
-            result: object,
-            history: list[object],
-            assume_yes: bool = False,
-        ) -> list[object]:
-            seen["assume_yes"] = assume_yes
-            return []
+        def _fake_approve(agent: object, result: object) -> tuple[object, bool]:
+            seen["approved"] = True
+            final = "submitted pk=42" if answered else DeferredToolRequests()
+            return _FakeResult(final), answered
 
         monkeypatch.setattr(
             commands, "_build_agent", lambda settings, profile, agent_type: object()
         )
         monkeypatch.setattr(commands, "ask", _fake_ask)
-        monkeypatch.setattr(commands, "_handle_deferred", _fake_handle)
+        monkeypatch.setattr(commands, "approve_until_answered", _fake_approve)
         return seen
 
     def test_the_flag_is_advertised(self) -> None:
@@ -301,18 +299,35 @@ class TestAskYes:
             pytest.param("--non-interactive", id="non-interactive"),
         ],
     )
-    def test_the_write_is_approved_and_the_run_succeeds(
+    def test_the_run_is_carried_through_and_the_answer_printed(
         self, monkeypatch: pytest.MonkeyPatch, flag: str
     ) -> None:
-        """Both spellings are the same flag: the approval flow runs with the
-        confirmation answered, and `ask` exits 0 instead of 2.
+        """Both spellings are the same flag, and both end in an *answer*.
+
+        Regression from the first graded run: `ask --yes` approved the agent's
+        first write and then exited, so the reply was the agent's opening
+        sentence and nothing was ever submitted. The run has to be carried
+        through to a final reply, which is what gets printed.
         """
         seen = self._spy(monkeypatch)
 
-        result = CliRunner().invoke(cli, ["ask", "submit a workflow", flag])
+        result = CliRunner().invoke(cli, ["ask", "run an scf", flag])
 
         assert result.exit_code == 0
-        assert seen["assume_yes"] is True
+        assert seen["approved"] is True
+        assert "submitted pk=42" in result.output
+
+    def test_a_spent_turn_budget_says_so(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """ "The agent stopped" and "we stopped the agent" are different facts,
+        and only one of them is about the agent. The output has to distinguish
+        them, or a graded run reads as an agent that gave up.
+        """
+        self._spy(monkeypatch, answered=False)
+
+        result = CliRunner().invoke(cli, ["ask", "run an scf", "--yes"])
+
+        assert result.exit_code == 0
+        assert "turn budget ran out" in result.output
 
     def test_without_the_flag_nothing_is_approved(
         self, monkeypatch: pytest.MonkeyPatch
@@ -325,7 +340,7 @@ class TestAskYes:
         result = CliRunner().invoke(cli, ["ask", "submit a workflow"])
 
         assert result.exit_code == 2
-        assert "assume_yes" not in seen
+        assert "approved" not in seen
         assert "interactive approval" in result.output
 
 
