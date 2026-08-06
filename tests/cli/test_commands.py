@@ -329,6 +329,54 @@ class TestAskYes:
         assert result.exit_code == 0
         assert "turn budget ran out" in result.output
 
+    def test_a_step_that_ends_in_a_write_feeds_the_next_one(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A plan step whose turn ended in an approval used to stop the plan.
+
+        It had nothing to hand on, because the approval *was* the end of the
+        turn. Now the step is carried through to an answer like any other, so
+        the plan continues and the next specialist is told what the write
+        produced.
+        """
+        from pydantic_ai.tools import DeferredToolRequests
+
+        from aiida_agents.agents.planner import Step
+        from aiida_agents.cli import commands
+
+        prompts: list[str] = []
+        outputs = iter([DeferredToolRequests(approvals=[]), "and then I analysed it"])
+
+        async def _fake_ask(
+            agent: object, question: str, message_history: object = None
+        ) -> _FakeResult:
+            prompts.append(question)
+            return _FakeResult(next(outputs))
+
+        monkeypatch.setattr(
+            commands,
+            "_resolve_plan",
+            lambda agent_type, question, settings: [
+                Step("execution", "import and submit"),
+                Step("analysis", "report what came of it"),
+            ],
+        )
+        monkeypatch.setattr(
+            commands, "_build_agent", lambda settings, profile, agent_type: object()
+        )
+        monkeypatch.setattr(commands, "ask", _fake_ask)
+        monkeypatch.setattr(
+            commands,
+            "approve_until_answered",
+            lambda agent, result: (_FakeResult("imported pk=7"), True),
+        )
+
+        result = CliRunner().invoke(cli, ["ask", "run an scf", "--yes"])
+
+        assert result.exit_code == 0
+        assert len(prompts) == 2  # the plan was not cut short
+        assert "imported pk=7" in prompts[1]  # and step 2 was told what happened
+
     def test_without_the_flag_nothing_is_approved(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
