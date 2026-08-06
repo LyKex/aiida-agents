@@ -20,6 +20,15 @@ Each record holds:
 * ``usage``: the run's ``RunUsage`` broken out into the billable categories.
 
 Appended, never rewritten: a run is a fact, and a file of them is a history.
+
+Two kinds of record share the file, told apart by ``kind``:
+
+* ``run`` -- one model run, written by :func:`record_run`;
+* ``approval`` -- what an approved write actually produced, written by
+  :func:`record_approvals`. An approval-gated tool has not run yet when its run
+  ends (that is the whole point of the gate), so the submission's pk exists only
+  after the decision. Without this second record the trace would say what the
+  agent proposed and never what came of it.
 """
 
 from __future__ import annotations
@@ -35,6 +44,7 @@ from aiida_agents._settings import LoggingSettings
 
 if TYPE_CHECKING:
     from pydantic_ai import Agent
+    from pydantic_ai.messages import ModelMessage
 
 logger = logging.getLogger(__name__)
 
@@ -122,15 +132,47 @@ def record_run(agent: Agent, result: Any) -> None:
     trace_file = LoggingSettings().trace_file
     if trace_file is None:
         return
-    provider, model = _model_identity(agent.model)
     _append(
         trace_file,
-        {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "provider": provider,
-            "model": model,
-            "agent": agent.name,
-            "usage": _usage_record(result.usage),
-            "messages": json.loads(result.all_messages_json()),
-        },
+        _record(agent, "run", _usage_record(result.usage))
+        | {"messages": json.loads(result.all_messages_json())},
     )
+
+
+def record_approvals(agent: Agent, messages: list[ModelMessage]) -> None:
+    """Append what an approved write produced, if the trace is on.
+
+    :func:`record_run` writes when the model call returns, which for an
+    approval-gated tool is *before* it has run: that record holds the proposed
+    call and no result. The outcome -- a submission's pk, an imported
+    structure's node -- exists only after the decision, and it is what anything
+    downstream has to follow to find the work. So the spliced history is
+    appended as its own record, ``kind='approval'``.
+
+    No model request happens here, so the usage is zero rather than absent: one
+    schema for every line, and summing a column of them still totals the run.
+    """
+    from pydantic_ai.messages import ModelMessagesTypeAdapter
+    from pydantic_ai.usage import RunUsage
+
+    trace_file = LoggingSettings().trace_file
+    if trace_file is None:
+        return
+    _append(
+        trace_file,
+        _record(agent, "approval", _usage_record(RunUsage()))
+        | {"messages": json.loads(ModelMessagesTypeAdapter.dump_json(messages))},
+    )
+
+
+def _record(agent: Agent, kind: str, usage: dict[str, Any]) -> dict[str, Any]:
+    """The fields every record carries, whatever produced it."""
+    provider, model = _model_identity(agent.model)
+    return {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "kind": kind,
+        "provider": provider,
+        "model": model,
+        "agent": agent.name,
+        "usage": usage,
+    }

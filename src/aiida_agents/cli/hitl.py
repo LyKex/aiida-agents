@@ -34,7 +34,7 @@ from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelRequest, ToolReturnPart
 from pydantic_ai.tools import DeferredToolRequests
 
-from aiida_agents._trace import record_run
+from aiida_agents._trace import record_approvals, record_run
 from aiida_agents.cli.output import _log_tool_calls_debug, _print_agent, console
 
 logger = logging.getLogger(__name__)
@@ -359,7 +359,12 @@ def _confirm_and_run(
 
     outcomes = _run_approvals(agent, previews, auto)
     click.echo()  # separate the summary from the next prompt
-    return _splice_outcomes(result, pending, outcomes)
+    updated = _splice_outcomes(result, pending, outcomes)
+    # The run's own trace record was written when the model call returned, which
+    # for an approval-gated tool is before it ran. This is the only place the
+    # outcome exists -- the pk a submission produced -- so it is recorded here.
+    record_approvals(agent, updated)
+    return updated
 
 
 def _rerun_with_denials(

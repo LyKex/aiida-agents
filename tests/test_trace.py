@@ -258,3 +258,83 @@ def test_record_run_is_a_no_op_without_the_setting(
     record_run(agent, result)
 
     assert list(tmp_path.iterdir()) == []
+
+
+class TestApprovalRecord:
+    """An approval-gated tool has not run when its model run ends -- that is the
+    gate. So the run's record holds the proposed call and no result, and what
+    the write actually produced (a submission's pk) is appended separately.
+    """
+
+    @staticmethod
+    def _spliced() -> list[Any]:
+        from pydantic_ai.messages import ModelRequest, ToolReturnPart
+
+        return [
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name="submit_workflow",
+                        content={"workflow": "PwBaseWorkChain", "pk": 42},
+                        tool_call_id="c1",
+                    )
+                ]
+            )
+        ]
+
+    def test_the_outcome_is_appended_as_its_own_record(self, trace_file: Path) -> None:
+        from aiida_agents._trace import record_approvals
+
+        record_approvals(Agent(TestModel(), name="execution"), self._spliced())
+
+        record = _records(trace_file)[0]
+        assert record["kind"] == "approval"
+        assert record["agent"] == "execution"
+
+    def test_the_submitted_pk_is_recoverable_from_it(self, trace_file: Path) -> None:
+        """What the record exists for: nothing downstream can find the work
+        without the pk, and the pk is only in the approved tool's return.
+        """
+        from aiida_agents._trace import record_approvals
+
+        record_approvals(Agent(TestModel()), self._spliced())
+
+        returns = [
+            part
+            for message in _records(trace_file)[0]["messages"]
+            for part in message["parts"]
+            if part["part_kind"] == "tool-return"
+        ]
+        assert [(r["tool_name"], r["content"]["pk"]) for r in returns] == [
+            ("submit_workflow", 42)
+        ]
+
+    def test_it_reports_no_usage_rather_than_none(self, trace_file: Path) -> None:
+        """No model request happens, but the schema stays one shape so a
+        consumer can sum a column without special-casing the record kind.
+        """
+        from aiida_agents._trace import record_approvals
+
+        record_approvals(Agent(TestModel()), self._spliced())
+
+        usage = _records(trace_file)[0]["usage"]
+        assert set(usage) == set(_USAGE_FIELDS)
+        assert usage["input_tokens"] == 0
+        assert usage["requests"] == 0
+
+    def test_a_model_run_is_tagged_as_such(self, trace_file: Path) -> None:
+        """The two kinds share the file, so both carry ``kind``."""
+        _run(Agent(TestModel()))
+
+        assert _records(trace_file)[0]["kind"] == "run"
+
+    def test_nothing_is_written_without_the_setting(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from aiida_agents._trace import record_approvals
+
+        monkeypatch.delenv("AIIDA_AGENTS_TRACE_FILE", raising=False)
+
+        record_approvals(Agent(TestModel()), self._spliced())
+
+        assert list(tmp_path.iterdir()) == []
