@@ -92,6 +92,30 @@ def test_record_names_the_model_that_actually_ran(trace_file: Path) -> None:
     assert record["model"] == "test"
 
 
+def test_record_names_the_specialist_that_ran(trace_file: Path) -> None:
+    """Which specialist answered is a per-run fact under ``auto`` routing, so it
+    belongs in the record rather than being inferred from the tool names.
+    """
+    agent = Agent(TestModel(), name="execution")
+
+    _run(agent)
+
+    assert _records(trace_file)[0]["agent"] == "execution"
+
+
+def test_every_specialist_is_named_by_get_agent() -> None:
+    """``get_agent`` is where the name comes from: without it pydantic-ai infers
+    one from the local variable, which is ``agent`` in all three builders.
+    """
+    from aiida_agents.agents import get_agent
+
+    assert [get_agent(name).name for name in ("analysis", "execution", "codegen")] == [
+        "analysis",
+        "execution",
+        "codegen",
+    ]
+
+
 def test_record_carries_usage_under_every_category(trace_file: Path) -> None:
     """All the billable categories are present, under stable names."""
     _run(Agent(TestModel()))

@@ -12,6 +12,8 @@ Each record holds:
 * ``provider`` / ``model``: the model that actually ran, read off the agent's
   model object rather than from settings, so a ``--model`` override or a
   mid-session ``/agent`` switch is recorded as what happened;
+* ``agent``: which specialist ran the turn (``analysis``, ``execution``,
+  ``codegen``), since ``auto`` routing means that is a per-run fact;
 * ``messages``: ``result.all_messages_json()`` verbatim -- pydantic-ai's own
   serialization of every request, response, tool call and tool return, parsed
   back into JSON so the record is one object rather than an embedded string;
@@ -127,6 +129,7 @@ def record_run(agent: Agent, result: Any) -> None:
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "provider": provider,
             "model": model,
+            "agent": agent.name,
             "usage": _usage_record(result.usage),
             "messages": json.loads(result.all_messages_json()),
         },

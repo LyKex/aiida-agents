@@ -32,7 +32,15 @@ def get_agent(agent_type: str = "analysis", **kwargs: t.Any) -> Agent:
         supported = ", ".join(repr(name) for name in builders)
         msg = f"Unknown agent_type: {agent_type!r}. Supported options: {supported}"
         raise ValueError(msg)
-    return builder(**kwargs)
+    agent = builder(**kwargs)
+    # Name the agent after the specialist it is. pydantic-ai otherwise infers a
+    # name from the variable the agent was assigned to -- ``agent`` in all three
+    # builders -- and that name is what identifies the specialist in the
+    # structured run trace and in pydantic-ai's own instrumentation. It matters
+    # most in ``auto`` mode, where one request can be answered by two of them in
+    # turn and the trace is the only record of which did what.
+    agent.name = agent_type.lower()
+    return agent
 
 
 __all__ = [
