@@ -36,7 +36,7 @@ from pydantic_ai.tools import DeferredToolRequests, ToolDenied
 from aiida_agents.agents import get_agent
 from aiida_agents.agents._errors import RetryOnToolError
 from aiida_agents.agents.analysis import _READ_TOOLS
-from aiida_agents.cli.hitl import _triage_submissions
+from aiida_agents.cli.hitl import _handle_deferred, _triage_submissions
 
 # Derived from the single source of truth in analysis.get_agent, so this tracks
 # the registered read tools instead of duplicating their names by hand.
@@ -553,3 +553,134 @@ def test_print_previews_shows_resolved_submission_and_raw_fallback(
     assert "INPUTS" in out
     assert "other" in out
     assert "{'k': 'v'}" in out  # raw args shown for the non-submit tool
+
+
+class _DeferredResult:
+    """The shape ``_handle_deferred`` reads off an ``AgentRunResult``.
+
+    Only ``output`` (the pending approvals) and ``all_messages()`` (what the
+    outcomes are spliced onto) are touched, so a stand-in keeps these tests off
+    a real provider while still exercising the real approval flow.
+    """
+
+    def __init__(self, pending: DeferredToolRequests) -> None:
+        self.output = pending
+
+    def all_messages(self) -> list[ModelMessage]:
+        return []
+
+
+class TestHeadlessApproval:
+    """``assume_yes`` answers the confirmation prompt in advance and changes
+    nothing else. It is what ``ask --yes`` drives, so a headless run must reach
+    the database through the same triage, execution and splice as the REPL --
+    not through a second implementation that could drift from it.
+    """
+
+    @staticmethod
+    def _write_tool(ran: list[int]) -> Callable[[int], str]:
+        def plugin_write(x: int) -> str:
+            """A plugin's write tool."""
+            ran.append(x)
+            return f"wrote {x}"
+
+        return plugin_write
+
+    def test_the_approved_tool_runs_without_a_prompt(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """No terminal is consulted: ``click.confirm`` is never called."""
+
+        def _no_prompt(*args: object, **kwargs: object) -> bool:
+            raise AssertionError("a headless run must not prompt")
+
+        monkeypatch.setattr("aiida_agents.cli.hitl.click.confirm", _no_prompt)
+        ran: list[int] = []
+        call = ToolCallPart(tool_name="plugin_write", args={"x": 3}, tool_call_id="c1")
+
+        _handle_deferred(
+            _approval_agent(self._write_tool(ran)),
+            _DeferredResult(DeferredToolRequests(approvals=[call])),
+            [],
+            assume_yes=True,
+        )
+
+        assert ran == [3]
+
+    def test_the_outcome_is_spliced_back_into_history(self) -> None:
+        """Same splice as the REPL's: the tool return the model never saw is
+        appended, so the submission stays in context and no tool call is left
+        unanswered.
+        """
+        ran: list[int] = []
+        call = ToolCallPart(tool_name="plugin_write", args={"x": 5}, tool_call_id="c1")
+
+        history = _handle_deferred(
+            _approval_agent(self._write_tool(ran)),
+            _DeferredResult(DeferredToolRequests(approvals=[call])),
+            [],
+            assume_yes=True,
+        )
+
+        returns = [
+            part
+            for message in history
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        assert [(p.tool_name, p.tool_call_id, p.content) for p in returns] == [
+            ("plugin_write", "c1", "wrote 5")
+        ]
+
+    def test_an_invalid_submission_is_still_refused_to_the_model(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``--yes`` approves; it does not validate. An unresolvable submission
+        never reaches the database -- it is denied back to the agent to correct,
+        exactly as in a REPL session.
+        """
+        rerun_with: list[dict[str, Any]] = []
+
+        def _fake_rerun(
+            agent: Agent,
+            result: Any,
+            pending: DeferredToolRequests,
+            auto: dict[str, Any],
+        ) -> Any:
+            rerun_with.append(auto)
+            return _DeferredResult(DeferredToolRequests(approvals=[]))
+
+        monkeypatch.setattr("aiida_agents.cli.hitl._rerun_with_denials", _fake_rerun)
+        call = ToolCallPart(
+            tool_name="submit_workflow",
+            args={"entry_point": MULTIPLY_ADD, "inputs": {"x": 1, "y": 2}},
+            tool_call_id="c1",
+        )
+
+        _handle_deferred(
+            _approval_agent(),
+            _DeferredResult(DeferredToolRequests(approvals=[call])),
+            [],
+            assume_yes=True,
+        )
+
+        assert [isinstance(auto["c1"], ToolDenied) for auto in rerun_with] == [True]
+
+    def test_without_it_the_prompt_still_decides(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The default is unchanged: the user is asked, and a "no" runs nothing."""
+        monkeypatch.setattr(
+            "aiida_agents.cli.hitl.click.confirm", lambda *a, **k: False
+        )
+        ran: list[int] = []
+        call = ToolCallPart(tool_name="plugin_write", args={"x": 3}, tool_call_id="c1")
+
+        history = _handle_deferred(
+            _approval_agent(self._write_tool(ran)),
+            _DeferredResult(DeferredToolRequests(approvals=[call])),
+            [],
+        )
+
+        assert ran == []
+        assert history == []

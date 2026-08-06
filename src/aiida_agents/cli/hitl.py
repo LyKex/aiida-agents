@@ -14,6 +14,12 @@ tool's own registered function, and submissions get an extra resolve-and-preview
 pass on top (see ``_triage_submissions``). Without that, a non-submission write
 tool -- ``import_structure``, or any write tool a plugin contributes -- is
 previewed, approved, and then silently dropped.
+
+The flow is also what ``ask --yes`` drives headlessly: the only thing that
+differs there is who answers the confirmation prompt (see ``_confirm_and_run``'s
+``assume_yes``). Triage, auto-denial of invalid submissions, main-thread
+execution and the splice back into history are shared, so a headless run and a
+REPL run submit through exactly the same code.
 """
 
 from __future__ import annotations
@@ -322,6 +328,7 @@ def _confirm_and_run(
     auto: dict[str, Any],
     previews: list[_Preview],
     history: list[ModelMessage],
+    assume_yes: bool = False,
 ) -> list[ModelMessage]:
     """Preview the pending calls, get the user's go/no-go, run the approved ones,
     and splice their outcomes into history.
@@ -329,15 +336,25 @@ def _confirm_and_run(
     Cancelling (an explicit no, or Ctrl-C / Ctrl-D, which raise ``click.Abort``)
     returns the pre-turn ``history`` unchanged and runs nothing, staying in the
     REPL rather than tearing down the session.
+
+    ``assume_yes`` stands in for the answer a terminal would give, and only for
+    that: the previews are still printed (they are the record of what was
+    approved, and the only place the resolved inputs appear), and everything
+    after the decision -- execution on the main thread, the splice back into
+    history -- is the same code. Only a caller that has no terminal to ask may
+    set it (``ask --yes``); the REPL never does.
     """
     _print_previews(previews)
-    try:
-        proceed = click.confirm("\nProceed?", default=False)
-    except click.Abort:
-        proceed = False
-    if not proceed:
-        click.echo("Cancelled - nothing was run.")
-        return history
+    if assume_yes:
+        click.echo("\nProceeding: approval assumed (--yes).")
+    else:
+        try:
+            proceed = click.confirm("\nProceed?", default=False)
+        except click.Abort:
+            proceed = False
+        if not proceed:
+            click.echo("Cancelled - nothing was run.")
+            return history
 
     outcomes = _run_approvals(agent, previews, auto)
     click.echo()  # separate the summary from the next prompt
@@ -374,7 +391,8 @@ def _handle_deferred(
     agent: Agent,
     result: Any,
     history: list[ModelMessage],
-) -> list[ModelMessage]:  # pragma: no cover
+    assume_yes: bool = False,
+) -> list[ModelMessage]:
     """Confirm and run pending submissions, denying invalid ones to the model.
 
     Each round triages the pending approvals (:func:`_triage_submissions`): if any
@@ -382,13 +400,21 @@ def _handle_deferred(
     invalid ones are denied back to the model to correct and the agent re-runs,
     looping until it stops proposing submissions or the retry budget is spent.
     Cancelling or exhausting the budget returns the pre-turn ``history`` unchanged.
+
+    ``assume_yes`` is passed straight through to :func:`_confirm_and_run` and
+    changes nothing else: a headless caller gets the same triage, the same
+    auto-denial of invalid submissions back to the model, the same main-thread
+    execution and the same splice. It exists so ``ask --yes`` reuses this flow
+    rather than reimplementing it.
     """
     for _ in range(_MAX_APPROVAL_ROUNDS):
         pending = result.output
         auto, previews = _triage_submissions(pending)
 
         if previews:
-            return _confirm_and_run(agent, result, pending, auto, previews, history)
+            return _confirm_and_run(
+                agent, result, pending, auto, previews, history, assume_yes
+            )
 
         if not auto:
             return history

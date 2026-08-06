@@ -244,6 +244,91 @@ def test_ask_rejects_a_deferred_write(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "interactive approval" in result.output
 
 
+class TestAskYes:
+    """`ask --yes` is what makes a headless run able to write.
+
+    Without it a proposed write stops the run (exit 2, tested above), so a
+    script, a benchmark, or CI can read a profile but never submit. The flag
+    hands the decision to the caller *and nothing else*: it is the REPL's own
+    approval flow that runs, so triage, auto-denial and the splice back into
+    history are not reimplemented here and cannot drift.
+    """
+
+    @staticmethod
+    def _spy(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
+        """Run `ask` against a deferred write, recording how it was handled."""
+        from pydantic_ai.tools import DeferredToolRequests
+
+        from aiida_agents.cli import commands
+
+        seen: dict[str, object] = {}
+
+        async def _fake_ask(
+            agent: object, question: str, message_history: object = None
+        ) -> _FakeResult:
+            return _FakeResult(DeferredToolRequests(approvals=[]))
+
+        def _fake_handle(
+            agent: object,
+            result: object,
+            history: list[object],
+            assume_yes: bool = False,
+        ) -> list[object]:
+            seen["assume_yes"] = assume_yes
+            return []
+
+        monkeypatch.setattr(
+            commands, "_build_agent", lambda settings, profile, agent_type: object()
+        )
+        monkeypatch.setattr(commands, "ask", _fake_ask)
+        monkeypatch.setattr(commands, "_handle_deferred", _fake_handle)
+        return seen
+
+    def test_the_flag_is_advertised(self) -> None:
+        """A caller (a runner, a script) checks `--yes` is supported before
+        relying on it, so it has to be visible in `--help`.
+        """
+        result = CliRunner().invoke(cli, ["ask", "-h"])
+
+        assert result.exit_code == 0
+        assert "--yes" in result.output
+        assert "--non-interactive" in result.output
+
+    @pytest.mark.parametrize(
+        "flag",
+        [
+            pytest.param("--yes", id="yes"),
+            pytest.param("--non-interactive", id="non-interactive"),
+        ],
+    )
+    def test_the_write_is_approved_and_the_run_succeeds(
+        self, monkeypatch: pytest.MonkeyPatch, flag: str
+    ) -> None:
+        """Both spellings are the same flag: the approval flow runs with the
+        confirmation answered, and `ask` exits 0 instead of 2.
+        """
+        seen = self._spy(monkeypatch)
+
+        result = CliRunner().invoke(cli, ["ask", "submit a workflow", flag])
+
+        assert result.exit_code == 0
+        assert seen["assume_yes"] is True
+
+    def test_without_the_flag_nothing_is_approved(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The default is untouched: the approval flow is never entered, and the
+        run still stops with the exit code and message it has today.
+        """
+        seen = self._spy(monkeypatch)
+
+        result = CliRunner().invoke(cli, ["ask", "submit a workflow"])
+
+        assert result.exit_code == 2
+        assert "assume_yes" not in seen
+        assert "interactive approval" in result.output
+
+
 def test_ask_reports_a_provider_failure_cleanly(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

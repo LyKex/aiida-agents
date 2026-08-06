@@ -30,6 +30,7 @@ from aiida_agents.cli.output import (
     _render_tool_calls,
     console,
 )
+from aiida_agents.cli.hitl import _handle_deferred
 from aiida_agents.cli.rag import rag
 from aiida_agents.cli.sandbox import sandbox
 from aiida_agents.cli.repl import _run_repl
@@ -129,10 +130,27 @@ def chat(ctx: click.Context) -> None:
     is_flag=True,
     help="Print the raw Markdown reply instead of rendering it (for piping/copy).",
 )
+@click.option(
+    "--yes",
+    "--non-interactive",
+    "assume_yes",
+    is_flag=True,
+    help=(
+        "Approve write actions instead of stopping, for a run with no terminal "
+        "(scripts, benchmarks, CI). Invalid submissions are still refused and "
+        "handed back to the agent to correct."
+    ),
+)
 @click.pass_context
 @_needs_recognized_settings
-def ask_cmd(ctx: click.Context, question: str, raw: bool) -> None:
-    """Answer a single question and exit (one-shot)."""
+def ask_cmd(ctx: click.Context, question: str, raw: bool, assume_yes: bool) -> None:
+    """Answer a single question and exit (one-shot).
+
+    A write action normally stops the run: it needs approval, and one-shot mode
+    has no terminal to ask. ``--yes`` answers that prompt in advance and lets the
+    run go through, using the same approval flow the REPL drives -- the agent's
+    proposal is still resolved, validated, and refused back to it if invalid.
+    """
     settings = _resolve_settings_or_fail(ctx.obj["provider"], ctx.obj["model"])
     steps = _resolve_plan(ctx.obj["agent"], question, settings)
 
@@ -159,15 +177,29 @@ def ask_cmd(ctx: click.Context, question: str, raw: bool) -> None:
 
         _render_tool_calls(result.new_messages(), console)  # debug-gated
         if isinstance(result.output, DeferredToolRequests):
-            # A write needs a terminal. Stopping here rather than continuing is
-            # the point: later steps would build on a submission that never
-            # happened.
-            click.echo(
-                "The agent proposed a write action, which needs interactive "
-                "approval. Re-run it in `aiida-agents chat`.",
-                err=True,
-            )
-            raise SystemExit(2)
+            if not assume_yes:
+                # A write needs a terminal. Stopping here rather than continuing
+                # is the point: later steps would build on a submission that
+                # never happened.
+                click.echo(
+                    "The agent proposed a write action, which needs interactive "
+                    "approval. Re-run it in `aiida-agents chat`, or pass --yes "
+                    "to approve without a terminal.",
+                    err=True,
+                )
+                raise SystemExit(2)
+            # The REPL's own approval flow, with the confirmation answered in
+            # advance. It runs the approved calls on the main thread and splices
+            # their outcomes into the history it returns.
+            _handle_deferred(agent, result, [], assume_yes=True)
+            # The turn ended in an approval rather than a reply, so there is no
+            # answer for a later step to build on -- the same stop the REPL makes
+            # for the same reason.
+            if index < len(steps):
+                click.echo(
+                    "Plan stopped: this step produced nothing to build on.", err=True
+                )
+            return
 
         if len(steps) > 1:
             console.print(
