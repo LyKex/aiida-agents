@@ -34,6 +34,7 @@ from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelRequest, ToolReturnPart
 from pydantic_ai.tools import DeferredToolRequests
 
+from aiida_agents._trace import record_run
 from aiida_agents.cli.output import _log_tool_calls_debug, _print_agent, console
 
 logger = logging.getLogger(__name__)
@@ -374,6 +375,11 @@ def _rerun_with_denials(
     executed), so this is thread-safe. Returns the new agent result, which may
     itself be a ``DeferredToolRequests`` if the correction proposed fresh
     submissions.
+
+    This is the one agent run that does not go through ``cli.agent.ask``, so it
+    records its own structured trace: a correction round costs tokens like any
+    other request, and a trace that quietly omitted them would under-report the
+    run's usage.
     """
     click.echo("\n⚠️  Inputs were invalid; asking the agent to correct them.")
     rerun = asyncio.run(
@@ -384,6 +390,7 @@ def _rerun_with_denials(
         )
     )
     _log_tool_calls_debug(rerun.new_messages(), console)
+    record_run(agent, rerun)
     return rerun
 
 

@@ -306,6 +306,15 @@ class LoggingSettings(_Base):
     full tool-call/agent-reply traces (logged at DEBUG regardless of log_level);
     other records follow log_level."""
 
+    trace_file: Path | None = None
+    """Optional JSONL trace file; a path enables the structured per-run trace.
+
+    One JSON object is appended per agent run: the provider and model, every
+    message / tool call / tool return as pydantic-ai serializes them, and the
+    run's token usage. Where ``log_file`` is prose for a human, this is a stable
+    shape for a program to read (a benchmark harness, a cost report). Both can be
+    on at once, and neither is on by default."""
+
 
 def _format_validation_error(exc: ValidationError) -> str:
     """Render a pydantic ``ValidationError`` as concise ``field: reason`` lines.

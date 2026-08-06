@@ -20,6 +20,7 @@ from pydantic_ai.messages import ModelMessage
 from typing_extensions import assert_never
 
 from aiida_agents._settings import ModelSettings, _Provider, _format_validation_error
+from aiida_agents._trace import record_run
 from aiida_agents.agents.planner import Specialist, Step, _as_specialist
 from aiida_agents.cli.ollama import _ensure_ollama_model, _ollama_pull
 from aiida_agents.agents.handoff import Handoff, NodeReference
@@ -74,6 +75,11 @@ async def ask(
     # Record the tool-call trace to the log file now (always); the console
     # render is the caller's job, done after any live spinner has stopped.
     _trace_tool_calls(result.new_messages())
+    # The structured sibling of that log: one JSONL record of the whole run
+    # (every message, plus token usage), written only when
+    # AIIDA_AGENTS_TRACE_FILE names a file. Hooked here because this is the one
+    # function both ``ask`` and ``chat`` run every turn through.
+    record_run(agent, result)
     return result
 
 

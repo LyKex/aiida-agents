@@ -102,10 +102,12 @@ _GROUP_DEFAULTS = [
         (
             "AIIDA_AGENTS_LOG_LEVEL",
             "AIIDA_AGENTS_LOG_FILE",
+            "AIIDA_AGENTS_TRACE_FILE",
         ),
         {
             "log_level": "WARNING",
             "log_file": None,
+            "trace_file": None,
         },
         id="logging",
     ),
