@@ -513,37 +513,130 @@ def _query_failed_attempts(filters: dict[str, t.Any]) -> dict[str, t.Any]:
     }
 
 
-def _query_available_pseudos(filters: dict[str, t.Any]) -> dict[str, t.Any]:
-    """Query real AiiDA database for installed pseudopotential families (UpfData groups)."""
+def _pseudo_family_type_strings() -> tuple[str, ...]:
+    """The group type strings that name a pseudopotential family.
+
+    Asked of aiida-pseudo's own registered classes rather than matched by a
+    prefix. The prefix used here before, ``aiida_pseudo%``, was the *package*
+    name and matched nothing: a family's type string comes from its
+    ``aiida.groups`` entry point, so ``SsspFamily`` is ``pseudo.family.sssp``.
+    Deriving the list also picks up a family type contributed by some other
+    plugin, which no hardcoded list would.
+
+    For ``aiida.groups``, the entry point name *is* the type string aiida-core
+    stores on the group, so the names are returned directly rather than read off
+    each class's private ``_type_string``.
+
+    Returns ``()`` when aiida-pseudo is absent. That is an ordinary profile, not
+    a failure: this tool reports what is there, and must not become the reason a
+    profile without aiida-pseudo cannot be inspected at all.
+    """
+    try:
+        from aiida_pseudo.groups.family import PseudoPotentialFamily
+    except ImportError:
+        logger.debug("aiida-pseudo is not installed; no family group types to query")
+        return ()
+
+    from aiida.plugins.entry_point import get_entry_point_names, load_entry_point
+
+    names: list[str] = []
+    for name in get_entry_point_names("aiida.groups"):
+        try:
+            group_class = load_entry_point("aiida.groups", name)
+        except Exception as exc:
+            # One unloadable plugin must not hide every other family.
+            logger.debug("Could not load group entry point %s: %s", name, exc)
+            continue
+        if isinstance(group_class, type) and issubclass(
+            group_class, PseudoPotentialFamily
+        ):
+            names.append(name)
+    return tuple(sorted(names))
+
+
+def _count_upf_nodes() -> int:
+    """How many UPF pseudopotential nodes the profile holds, of either flavour.
+
+    aiida-core's legacy ``data.core.upf.UpfData`` *and* aiida-pseudo's
+    ``data.pseudo.upf.UpfData``. Counting only the first -- ``orm.UpfData`` --
+    reported 0 on every profile whose pseudos came from ``aiida-pseudo``, which
+    is every real one: they are unrelated classes with different node types.
+    """
+    from aiida import orm
+
+    node_classes: list[t.Any] = [orm.UpfData]
+    try:
+        from aiida_pseudo.data.pseudo.upf import UpfData as PseudoUpfData
+
+        node_classes.append(PseudoUpfData)
+    except ImportError:
+        logger.debug("aiida-pseudo is not installed; counting legacy UpfData only")
+
+    total = 0
+    for node_class in node_classes:
+        try:
+            total += orm.QueryBuilder().append(node_class).count()
+        except Exception as exc:
+            logger.debug("Could not count %s nodes: %s", node_class, exc)
+    return total
+
+
+def _count_family_members(group_id: int) -> int | None:
+    """How many nodes a family holds, or ``None`` if that cannot be determined.
+
+    Reported per family because "a family is installed" and "that family covers
+    the elements I need" are different questions, and an empty family is
+    indistinguishable from a usable one without a number.
+    """
     from aiida import orm
 
     try:
         qb = orm.QueryBuilder()
-        qb.append(
-            orm.Group,
-            filters={"type_string": {"like": "aiida_pseudo%"}},
-            project=["label", "type_string", "description"],
-        )
-        all_groups = qb.all()
+        qb.append(orm.Group, filters={"id": group_id}, tag="family")
+        qb.append(orm.Data, with_group="family")
+        return int(qb.count())
     except Exception as exc:
-        logger.debug("Could not query Groups for pseudopotentials: %s", exc)
-        all_groups = []
+        logger.debug("Could not count members of group %s: %s", group_id, exc)
+        return None
+
+
+def _query_available_pseudos(filters: dict[str, t.Any]) -> dict[str, t.Any]:
+    """Report the pseudopotential families installed in the active profile.
+
+    A label reported here is what a caller passes as a workflow's
+    ``pseudo_family``, so being wrong is not cosmetic: an empty answer on a
+    profile that does hold a family reads to an agent as "this machine cannot
+    run anything", and it stops trying. That is exactly what happened.
+    """
+    from aiida import orm
+
+    family_types = _pseudo_family_type_strings()
+    all_groups: list[t.Any] = []
+    if family_types:
+        try:
+            qb = orm.QueryBuilder()
+            qb.append(
+                orm.Group,
+                filters={"type_string": {"in": list(family_types)}},
+                project=["label", "type_string", "description", "id"],
+            )
+            all_groups = qb.all()
+        except Exception as exc:
+            logger.debug("Could not query Groups for pseudopotentials: %s", exc)
+            all_groups = []
 
     pseudo_families: list[dict[str, t.Any]] = []
-    for label, type_str, desc in all_groups:
+    for label, type_str, desc, group_id in all_groups:
         pseudo_families.append(
             {
                 "label": str(label),
                 "type_string": str(type_str),
                 "description": str(desc) if desc else "",
+                "count": _count_family_members(int(group_id)),
             }
         )
 
-    try:
-        upf_count = orm.QueryBuilder().append(orm.UpfData).count()
-    except Exception as exc:
-        logger.debug("Could not count UpfData nodes: %s", exc)
-        upf_count = 0
+    upf_count = _count_upf_nodes()
 
     if not pseudo_families and upf_count == 0:
         note = (
@@ -554,7 +647,15 @@ def _query_available_pseudos(filters: dict[str, t.Any]) -> dict[str, t.Any]:
     elif not pseudo_families:
         note = f"Found {upf_count} UpfData node(s), but no named pseudo family groups."
     else:
-        note = f"Found {len(pseudo_families)} pseudopotential family/families installed in active AiiDA profile."
+        # Name them. The label is the usable part -- it is what a workflow's
+        # `pseudo_family` port takes -- and a count of anonymous families would
+        # leave a caller having to ask a second question to get it.
+        labels = ", ".join(family["label"] for family in pseudo_families)
+        note = (
+            f"Found {len(pseudo_families)} pseudopotential family/families in the "
+            f"active AiiDA profile: {labels}. Pass a label as the workflow's "
+            "`pseudo_family` input."
+        )
 
     return {
         "query_type": "available_pseudos",

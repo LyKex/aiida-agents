@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from typing import Any
 
@@ -378,3 +380,112 @@ class TestTheToolStatesNothingItCannotSupport:
         assert "installed_families" in res
         if not res["installed_families"]:
             assert "aiida-pseudo install" in res["note"]
+
+
+# Enough of a UPF for aiida-pseudo to parse an element out of the filename and
+# store it; none of the physics is read by anything under test. Same trick as
+# tests/tools/execution/test_ranges.py, for the same reason: a real family
+# without several hundred megabytes of pseudopotentials.
+_UPF = """<UPF version="2.0.1">
+<PP_HEADER element="Si" pseudo_type="NC" z_valence="4.0"/>
+</UPF>
+"""
+
+# A real SSSP configuration label -- ``SsspFamily`` validates against its own
+# list, so an invented one is rejected. PBEsol, where tests/tools/execution/
+# test_ranges.py installs PBE, so the two can share the session profile.
+_BENCH_FAMILY_LABEL = "SSSP/1.3/PBEsol/efficiency"
+
+
+@pytest.fixture(scope="module")
+def installed_pseudo_family(tmp_path_factory: pytest.TempPathFactory) -> Any:
+    """A real ``SsspFamily``, installed in the test profile.
+
+    The whole bug was that a profile *with* a family reported none, so a fixture
+    that stubs the query out would restage it. This is aiida-pseudo's own class,
+    stored through aiida-pseudo's own installer path, so the group type string
+    and the node type are whatever that package really writes.
+    """
+    from aiida_pseudo.groups.family.sssp import SsspFamily
+
+    dirpath: Path = tmp_path_factory.mktemp("pseudos")
+    (dirpath / "Si.upf").write_text(_UPF)
+    return SsspFamily.create_from_folder(dirpath, _BENCH_FAMILY_LABEL)
+
+
+class TestInstalledPseudoFamiliesAreFound:
+    """A profile that holds a family must not be reported as empty.
+
+    The filter here asked for groups whose ``type_string`` began with
+    ``aiida_pseudo`` -- the *package* name -- and counted ``orm.UpfData``, which
+    is aiida-core's legacy class. aiida-pseudo writes neither: its families are
+    ``pseudo.family.*`` and its pseudos are ``data.pseudo.upf.UpfData``. So the
+    tool answered "nothing installed, run aiida-pseudo install sssp" on every
+    profile whose pseudos came from aiida-pseudo, which is every real one. On a
+    graded run the agent believed it and stopped.
+
+    The previous test only asserted the empty case, and did so behind
+    ``if not res["installed_families"]`` -- so it passed either way and could
+    never have caught this. These do not use the tool's own answer to decide
+    what to assert.
+    """
+
+    def test_the_family_types_come_from_aiida_pseudos_own_classes(self) -> None:
+        """Not a hardcoded prefix: every registered family class is included,
+        including one a different plugin might contribute.
+        """
+        from aiida_agents.tools.run_context import _pseudo_family_type_strings
+
+        types = _pseudo_family_type_strings()
+
+        assert "pseudo.family.sssp" in types
+        assert "pseudo.family" in types
+        # The old filter's idea of a type string, which matches nothing at all.
+        assert not any(name.startswith("aiida_pseudo") for name in types)
+
+    def test_an_installed_family_is_named(self, installed_pseudo_family: Any) -> None:
+        res = query_run_context(query_type="available_pseudos", filters={})
+
+        found = [
+            family
+            for family in res["installed_families"]
+            if family["label"] == _BENCH_FAMILY_LABEL
+        ]
+        assert found, (
+            f"the installed family is missing from {res['installed_families']}"
+        )
+        assert found[0]["type_string"] == "pseudo.family.sssp"
+
+    def test_the_family_reports_how_many_pseudos_it_holds(
+        self, installed_pseudo_family: Any
+    ) -> None:
+        """ "A family is installed" and "it covers my elements" are different
+        questions; an empty family looks usable without a count.
+        """
+        res = query_run_context(query_type="available_pseudos", filters={})
+
+        found = next(
+            family
+            for family in res["installed_families"]
+            if family["label"] == _BENCH_FAMILY_LABEL
+        )
+        assert found["count"] == 1
+
+    def test_aiida_pseudos_upf_nodes_are_counted(
+        self, installed_pseudo_family: Any
+    ) -> None:
+        """``orm.UpfData`` alone counted 0 on every aiida-pseudo profile."""
+        res = query_run_context(query_type="available_pseudos", filters={})
+
+        assert res["upf_data_count"] >= 1
+
+    def test_the_note_names_the_label_a_caller_would_pass(
+        self, installed_pseudo_family: Any
+    ) -> None:
+        """The label is the usable part -- it is a workflow's ``pseudo_family``
+        input -- and a bare count would leave the caller to ask again.
+        """
+        res = query_run_context(query_type="available_pseudos", filters={})
+
+        assert _BENCH_FAMILY_LABEL in res["note"]
+        assert "aiida-pseudo install" not in res["note"]
