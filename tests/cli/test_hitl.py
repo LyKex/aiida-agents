@@ -833,3 +833,98 @@ class TestApproveUntilAnswered:
         result, answered = approve_until_answered(agent, first)
 
         assert (result.output, answered) == ("42", True)
+
+
+class TestWritesSurviveAToolCallOnAnotherThread:
+    """An approved write must not depend on which thread ran the tools before it.
+
+    AiiDA's storage hands out a SQLAlchemy ``scoped_session`` -- one per thread
+    -- but caches the profile's default user on the backend, shared by all of
+    them. ``Node.__init__`` resolves that user, so a read tool that merely
+    *constructs* a node (``build_workflow_inputs``, and any
+    ``get_builder_from_protocol`` behind it) binds it to whichever thread it ran
+    on. pydantic-ai runs sync tools on a worker thread, so every later write
+    then failed::
+
+        Object '<DbUser at 0x...>' is already attached to session '1' (this is '2')
+
+    A graded run hit this four approval rounds in a row and died when a tool
+    exhausted its retries. It had passed testing because the write happened to
+    come first, which binds the user to the main thread and is harmless.
+    """
+
+    @staticmethod
+    def _cached_user_session() -> object:
+        """Which session AiiDA's cached default user is currently attached to.
+
+        Private attributes on purpose: this is the precondition that makes the
+        test mean anything, and asserting it is what stops the test from
+        passing on a profile where the hazard was never set up. The previous
+        pseudo-family test was vacuous in exactly that way.
+        """
+        from aiida.manage import get_manager
+        from sqlalchemy.orm import object_session
+
+        # ``Any``: the SQLAlchemy model behind a user, and the backend's
+        # per-thread session, are implementation detail that aiida-core's typed
+        # front-end deliberately does not expose.
+        storage: Any = get_manager().get_profile_storage()
+        cached: Any = storage._default_user
+        if cached is None:
+            return None
+        return object_session(cached.backend_entity.bare_model)
+
+    @staticmethod
+    def _main_thread_session() -> object:
+        from aiida.manage import get_manager
+
+        storage: Any = get_manager().get_profile_storage()
+        return storage.get_session()
+
+    def test_a_write_survives_a_default_user_bound_on_a_worker_thread(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        from aiida.manage import get_manager
+
+        from aiida_agents.cli.hitl import _handle_deferred
+
+        stored: list[int] = []
+
+        def store_marker(text: str) -> int:
+            """A write tool: stores a node."""
+            node = orm.Dict(dict={"marker": text}).store()
+            assert node.pk is not None
+            stored.append(node.pk)
+            return int(node.pk)
+
+        agent = _approval_agent(store_marker)
+        call = ToolCallPart(
+            tool_name="store_marker", args={"text": "hi"}, tool_call_id="c1"
+        )
+
+        # Drop the cached user so the *worker* is the thread that resolves it,
+        # which is the production ordering: read tools run before the write.
+        get_manager().get_profile_storage().reset_default_user()
+
+        # The pool stays open across the write. pydantic-ai's worker thread is
+        # alive for the whole agent run and scoped_session keeps that thread's
+        # session while it lives; letting the pool shut down first releases the
+        # session and hides the bug.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(lambda: orm.Dict(dict={"built": True})).result()
+
+            # The hazard is really set up: the cached user belongs to a session
+            # that is not this thread's.
+            bound = self._cached_user_session()
+            assert bound is not None
+            assert bound is not self._main_thread_session()
+
+            _handle_deferred(
+                agent,
+                _DeferredResult(DeferredToolRequests(approvals=[call])),
+                [],
+                assume_yes=True,
+            )
+
+        assert len(stored) == 1
+        assert orm.load_node(stored[0]).get_dict() == {"marker": "hi"}

@@ -430,6 +430,16 @@ def _handle_deferred(
     rather than reimplementing it.
     """
     for _ in range(_MAX_APPROVAL_ROUNDS):
+        # Everything below touches AiiDA's storage on *this* thread: resolving a
+        # submission's inputs at triage, and running the approved calls. A read
+        # tool that ran on a pydantic-ai worker thread may have left the cached
+        # default user attached to that worker's session, which makes every
+        # write here fail. See the helper for the whole story. Imported here,
+        # not at module scope, so ``--help`` still never loads AiiDA.
+        from aiida_agents.tools._orm import bind_default_user_to_this_thread
+
+        bind_default_user_to_this_thread()
+
         pending = result.output
         auto, previews = _triage_submissions(pending)
 
